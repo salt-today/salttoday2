@@ -10,6 +10,8 @@ import (
 	scrpr "github.com/salt-today/salttoday2/internal/scraper"
 )
 
+const maxRunDuration = 30 * time.Minute
+
 func main() {
 	startTime := time.Now()
 	ctx := context.Background()
@@ -17,6 +19,14 @@ func main() {
 
 	log.Info("========================================")
 	log.Info("Scraper starting...")
+
+	// Railway skips cron runs while a previous run is still alive, so a single
+	// hung Playwright call would stop all scraping. Kill the process if a run
+	// takes too long; the next cron run starts fresh.
+	time.AfterFunc(maxRunDuration, func() {
+		log.WithField("max_run_duration", maxRunDuration).Error("Scraper exceeded max run duration - exiting")
+		os.Exit(1)
+	})
 	log.WithField("args", os.Args).Info("Command-line arguments")
 
 	// Validate command-line arguments

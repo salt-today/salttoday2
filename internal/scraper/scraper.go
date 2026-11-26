@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mxschmitt/playwright-go"
@@ -157,21 +158,13 @@ func (s *Scraper) ScrapeAndStoreComments(ctx context.Context, daysAgo int, force
 		return nil
 	}
 
-	// Scrape comments concurrently
-	comments, users, err := s.scrapeCommentsConcurrently(ctx, articles)
-	if err != nil {
-		return err
-	}
-
-	// Store results
-	if err := s.storeCommentsAndUsers(ctx, storage, comments, users, articles); err != nil {
-		return err
-	}
+	// Scrape comments concurrently, storing each article's results as it
+	// finishes so a run cut short still keeps its progress.
+	commentsFound := s.scrapeCommentsConcurrently(ctx, storage, articles)
 
 	logEntry.WithFields(logrus.Fields{
 		"articles_processed": len(articles),
-		"comments_found":     len(comments),
-		"users_found":        len(users),
+		"comments_found":     commentsFound,
 	}).Info("Comments scraping completed")
 
 	return nil
@@ -297,7 +290,9 @@ func (s *Scraper) shouldScrapeArticle(article *store.Article, now time.Time) boo
 	}
 }
 
-func (s *Scraper) scrapeCommentsConcurrently(ctx context.Context, articles []*store.Article) ([]*store.Comment, []*store.User, error) {
+// scrapeCommentsConcurrently scrapes and stores comments for the articles
+// concurrently and returns how many comments were found.
+func (s *Scraper) scrapeCommentsConcurrently(ctx context.Context, storage store.Storage, articles []*store.Article) int {
 	logEntry := logger.New(ctx).WithField("operation", "concurrent_comments")
 
 	articleChan := make(chan *store.Article, len(articles))
@@ -307,10 +302,8 @@ func (s *Scraper) scrapeCommentsConcurrently(ctx context.Context, articles []*st
 	close(articleChan)
 
 	var (
-		allComments     []*store.Comment
-		userIDToNameMap = make(map[string]string)
-		mu              sync.Mutex
-		wg              sync.WaitGroup
+		commentsFound atomic.Int64
+		wg            sync.WaitGroup
 	)
 
 	logEntry.WithFields(logrus.Fields{
@@ -318,36 +311,21 @@ func (s *Scraper) scrapeCommentsConcurrently(ctx context.Context, articles []*st
 		"workers":        s.config.MaxCommentWorkers,
 	}).Info("Starting concurrent comment scraping")
 
-	// Start workers
 	for workerID := range s.config.MaxCommentWorkers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			s.commentWorker(ctx, id, articleChan, &allComments, &userIDToNameMap, &mu)
+			s.commentWorker(ctx, id, storage, articleChan, &commentsFound)
 		}(workerID)
 	}
 
 	wg.Wait()
 
-	// Convert user map to slice
-	users := make([]*store.User, 0, len(userIDToNameMap))
-	for userID, userName := range userIDToNameMap {
-		users = append(users, &store.User{
-			ID:       userID,
-			UserName: userName,
-		})
-	}
-
-	logEntry.WithFields(logrus.Fields{
-		"comments_found": len(allComments),
-		"users_found":    len(users),
-	}).Info("Comment scraping completed")
-
-	return allComments, users, nil
+	return int(commentsFound.Load())
 }
 
-// commentWorker processes articles for comment scraping
-func (s *Scraper) commentWorker(ctx context.Context, workerID int, articleChan <-chan *store.Article, allComments *[]*store.Comment, userIDToNameMap *map[string]string, mu *sync.Mutex) {
+// commentWorker scrapes and stores comments for each article it receives
+func (s *Scraper) commentWorker(ctx context.Context, workerID int, storage store.Storage, articleChan <-chan *store.Article, commentsFound *atomic.Int64) {
 	workerLogger := logger.New(ctx).WithField("worker_id", workerID)
 
 	for article := range articleChan {
@@ -359,13 +337,11 @@ func (s *Scraper) commentWorker(ctx context.Context, workerID int, articleChan <
 			continue
 		}
 
-		// Thread-safe update
-		mu.Lock()
-		*allComments = append(*allComments, comments...)
-		for _, user := range users {
-			(*userIDToNameMap)[user.ID] = user.UserName
+		if err := s.storeCommentsAndUsers(ctx, storage, comments, users, article); err != nil {
+			workerLogger.WithError(err).WithField("article_id", article.ID).Error("Failed to store comments")
+			continue
 		}
-		mu.Unlock()
+		commentsFound.Add(int64(len(comments)))
 
 		workerLogger.WithFields(logrus.Fields{
 			"article_id":     article.ID,
@@ -385,7 +361,7 @@ func (s *Scraper) ScrapeCommentsFromArticle(ctx context.Context, article *store.
 	return strategy.ScrapeComments(ctx, article)
 }
 
-func (s *Scraper) storeCommentsAndUsers(ctx context.Context, storage store.Storage, comments []*store.Comment, users []*store.User, articles []*store.Article) error {
+func (s *Scraper) storeCommentsAndUsers(ctx context.Context, storage store.Storage, comments []*store.Comment, users []*store.User, article *store.Article) error {
 	// Store comments and users, update article scrape times
 	if len(comments) > 0 {
 		if err := storage.AddComments(ctx, comments); err != nil {
@@ -399,12 +375,7 @@ func (s *Scraper) storeCommentsAndUsers(ctx context.Context, storage store.Stora
 		}
 	}
 
-	// Update scrape times
-	articleIDs := make([]string, len(articles))
-	for i, article := range articles {
-		articleIDs[i] = article.ID
-	}
-	storage.SetArticleScrapedAt(ctx, time.Now(), articleIDs...)
+	storage.SetArticleScrapedAt(ctx, time.Now(), article.ID)
 
 	return nil
 }
